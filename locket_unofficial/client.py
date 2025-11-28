@@ -4,19 +4,53 @@ import requests
 from .config import Config
 from .errors import ApiError
 from .http import make_session
+from .logger import get_logger
+
+logger = get_logger(__name__)
 
 
 class LocketClient:
-    BASE_API = "https://api.locketcamera.com"
-    GET_ACCOUNT_INFO_URL = "https://www.googleapis.com/identitytoolkit/v3/relyingparty/getAccountInfo"
+    """
+    Client for interacting with Locket Camera API.
+    
+    This class provides methods to perform authenticated API requests to the Locket
+    Camera service, including fetching moments, managing user profile, and sending messages.
+    
+    Features:
+    - Automatic session management and pooling
+    - Context manager support for proper cleanup
+    - Built-in error handling and logging
+    - Support for Firebase App Check
+    
+    Example:
+        >>> with LocketClient(token) as client:
+        ...     moments = client.get_latest_moment_v2()
+    
+    Args:
+        id_token (str): Firebase authentication token
+        config (Config, optional): Configuration object. Defaults to Config()
+        session (requests.Session, optional): HTTP session. Creates new if not provided
+    """
 
     def __init__(self, id_token: str, config: Optional[Config] = None, session: Optional[requests.Session] = None):
-        """
-        id_token: Firebase ID token sau khi login
-        """
+        """Initialize client with authentication token."""
         self.config = config or Config()
         self.id_token = id_token
+        self._session: Optional[requests.Session] = None
         self.session = session or make_session()
+        self._owns_session = session is None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        """Close the session if we created it."""
+        if self._owns_session and self.session:
+            self.session.close()
+            self.session = None
 
     # -----------------------------
     # Internal helpers
@@ -47,15 +81,29 @@ class LocketClient:
                 "This endpoint requires X-Firebase-AppCheck. "
                 "Set X_FIREBASE_APPCHECK in your .env"
             )
-        resp = self.session.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=(self.config.timeout_connect, self.config.timeout_read),
-        )
-        if not resp.ok:
-            raise ApiError(f"POST {url} failed", status_code=resp.status_code, payload=resp.text)
-        return resp.json()
+        try:
+            logger.debug(f"POST {url} with payload keys: {list(payload.get('data', {}).keys())}")
+            resp = self.session.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(self.config.timeout_connect, self.config.timeout_read),
+            )
+            if not resp.ok:
+                logger.error(f"POST {url} failed with status {resp.status_code}")
+                raise ApiError(
+                    f"POST {url} failed with status {resp.status_code}",
+                    status_code=resp.status_code,
+                    payload=resp.text[:1000]  # Limit response text to 1000 chars
+                )
+            logger.debug(f"POST {url} success")
+            return resp.json()
+        except requests.Timeout as e:
+            logger.error(f"POST {url} timeout: {e}")
+            raise ApiError(f"POST {url} timeout", payload=str(e))
+        except requests.RequestException as e:
+            logger.error(f"POST {url} request failed: {e}")
+            raise ApiError(f"POST {url} request failed", payload=str(e))
 
     # -----------------------------
     # Existing endpoints (giữ lại)
@@ -112,7 +160,18 @@ class LocketClient:
         should_count_missed_moments: bool = True
     ) -> Dict[str, Any]:
         """
-        Hoạt động chỉ với id_token (không cần App Check).
+        Fetch the latest moment from friends/connections.
+        
+        This endpoint does not require Firebase App Check.
+        
+        Args:
+            excluded_users (List[str], optional): User IDs to exclude from results
+            sync_token (str, optional): Token for pagination/sync
+            fetch_streak (bool): Whether to include streak information
+            should_count_missed_moments (bool): Count missed moments. Defaults to True
+            
+        Returns:
+            dict: Latest moment data including photos, streaks, etc.
         """
         url = f"{self.BASE_API}/getLatestMomentV2"
         payload = {
@@ -137,8 +196,21 @@ class LocketClient:
         last_name: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Thay đổi thông tin hồ sơ. Theo mô tả, endpoint yêu cầu App Check.
-        Truyền ít nhất một trong các field: badge / first_name / last_name
+        Update user profile information.
+        
+        This endpoint requires Firebase App Check token.
+        At least one field must be provided.
+        
+        Args:
+            badge (str, optional): Badge type to set
+            first_name (str, optional): User's first name
+            last_name (str, optional): User's last name
+            
+        Returns:
+            dict: Updated profile information
+            
+        Raises:
+            ApiError: If no fields provided or App Check token missing
         """
         url = f"{self.BASE_API}/changeProfileInfo"
         data: Dict[str, Any] = {}
@@ -155,12 +227,19 @@ class LocketClient:
 
     # 3) updateEmailAddress
     def update_email_address(self, email: str) -> Dict[str, Any]:
+        """
+        Update the user's email address.
+        
+        Args:
+            email (str): New email address
+            
+        Returns:
+            dict: Confirmation response
+        """
         url = f"{self.BASE_API}/updateEmailAddress"
         payload = {"data": {"email": email}}
-        # Có thể cần App Check ở môi trường thật → nếu server yêu cầu sẽ trả 403
         return self._post(url, payload)
 
-    # 4) sendVerificationCode (đổi số điện thoại)
     def send_verification_code(
         self,
         phone: str,
@@ -169,6 +248,20 @@ class LocketClient:
         platform: str = "ios",
         is_retry: bool = False
     ) -> Dict[str, Any]:
+        """
+        Send verification code to phone number.
+        
+        Typically used for changing phone number or identity verification.
+        
+        Args:
+            phone (str): Phone number (E.164 format recommended, e.g. "+84987654321")
+            operation (str): Operation type (default: "change_number")
+            platform (str): Platform type (default: "ios")
+            is_retry (bool): Whether this is a retry. Defaults to False
+            
+        Returns:
+            dict: Response indicating if code was sent successfully
+        """
         url = f"{self.BASE_API}/sendVerificationCode"
         payload = {
             "data": {
@@ -180,7 +273,6 @@ class LocketClient:
         }
         return self._post(url, payload)
 
-    # 5) sendChatMessageV2
     def send_chat_message_v2(
         self,
         receiver_uid: str,
@@ -190,6 +282,21 @@ class LocketClient:
         moment_uid: Optional[str] = None,
         from_memory: bool = False
     ) -> Dict[str, Any]:
+        """
+        Send a chat message to another user.
+        
+        Can be associated with a moment or sent from memory.
+        
+        Args:
+            receiver_uid (str): User ID of the message recipient
+            client_token (str): Unique client token (UUID format recommended)
+            msg (str): Message content
+            moment_uid (str, optional): Associated moment UID
+            from_memory (bool): Whether message is from memory. Defaults to False
+            
+        Returns:
+            dict: Message delivery confirmation
+        """
         url = f"{self.BASE_API}/sendChatMessageV2"
         payload = {
             "data": {

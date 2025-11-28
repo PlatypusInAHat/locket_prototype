@@ -5,13 +5,36 @@ import requests
 from .config import Config
 from .errors import AuthError
 from .http import make_session
+from .logger import get_logger
+
+logger = get_logger(__name__)
 
 
 class Auth:
     """
-    Đăng nhập Firebase Auth (Identity Toolkit) để lấy idToken.
-    - Key bị restrict theo iOS app => phải gửi header `X-Ios-Bundle-Identifier`.
-    - Thử lần lượt v1 rồi v3 để tương thích nhiều dự án.
+    Handle Firebase Authentication for Locket Camera API.
+    
+    This class manages user authentication through Firebase Identity Toolkit,
+    obtaining an idToken needed for API requests.
+    
+    Features:
+    - Supports both Firebase v1 and v3 authentication endpoints
+    - Automatically retries with fallback endpoints
+    - Context manager support for proper resource cleanup
+    - Compatible with iOS app key restrictions
+    
+    Example:
+        >>> with Auth("email@example.com", "password") as auth:
+        ...     token = auth.get_token()
+        
+    Args:
+        email (str): User email address
+        password (str): User password
+        config (Config, optional): Configuration object. Defaults to Config()
+        session (requests.Session, optional): HTTP session. Creates new if not provided
+        
+    Raises:
+        AuthError: If FIREBASE_API_KEY is not configured
     """
     # Cả 2 endpoint của Identity Toolkit
     V1_SIGNIN_URL = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"
@@ -26,15 +49,38 @@ class Auth:
         config: Optional[Config] = None,
         session: Optional[requests.Session] = None,
     ):
+        """
+        Initialize Auth instance.
+        
+        Args:
+            email: User email
+            password: User password
+            config: Configuration (uses env variables if not provided)
+            session: Existing HTTP session (creates new if not provided)
+        """
         self.config = config or Config()
         self.email = email
         self.password = password
         self.device_id = str(uuid.uuid4()).upper()
         self._token: Optional[str] = None
+        self._session: Optional[requests.Session] = None
         self.session = session or make_session()
+        self._owns_session = session is None  # Track if we created the session
 
         if not self.config.firebase_api_key:
             raise AuthError("FIREBASE_API_KEY missing in env/.env")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def close(self):
+        """Close the session if we created it."""
+        if self._owns_session and self.session:
+            self.session.close()
+            self.session = None
 
     def create_token(self) -> str:
         """
@@ -63,25 +109,42 @@ class Auth:
         last_err = None
         # Thử v1 trước, sau đó v3
         for url in (self.V1_SIGNIN_URL, self.V3_VERIFY_URL):
-            resp = self.session.post(
-                url,
-                params={"key": key},
-                json=data,
-                headers=headers,
-                timeout=(5, 20),
-            )
-            if resp.ok:
-                token = resp.json().get("idToken")
-                if token:
-                    self._token = token
-                    return token
-                last_err = f"Missing idToken in response ({url})"
-            else:
-                last_err = f"{resp.status_code} {resp.text[:400]}"
+            try:
+                resp = self.session.post(
+                    url,
+                    params={"key": key},
+                    json=data,
+                    headers=headers,
+                    timeout=(5, 20),
+                )
+                if resp.ok:
+                    response_data = resp.json()
+                    token = response_data.get("idToken")
+                    if token:
+                        self._token = token
+                        return token
+                    last_err = f"Missing idToken in response ({url}): {response_data}"
+                else:
+                    last_err = f"{resp.status_code} {resp.text[:400]}"
+            except requests.Timeout:
+                last_err = f"Timeout on {url}"
+            except requests.RequestException as e:
+                last_err = f"Request failed on {url}: {str(e)}"
 
         raise AuthError(f"Login failed. Last error: {last_err}")
 
     def get_token(self) -> str:
+        """
+        Get the current authentication token.
+        
+        If no token exists, creates a new one by calling create_token().
+        
+        Returns:
+            str: Firebase ID token for API requests
+            
+        Raises:
+            AuthError: If authentication fails
+        """
         return self._token or self.create_token()
 
 
